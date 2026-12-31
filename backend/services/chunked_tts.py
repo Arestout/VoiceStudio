@@ -751,3 +751,76 @@ def concatenate_audio_chunks(chunks: list, sample_rate: int,
             )
         out[..., start + ov : start + chunk.shape[-1]] = chunk[..., ov:]
     return out
+
+
+class RollingAudioContext:
+    """Bounded multi-turn audio-context window for adapter-capable TTS backends.
+
+    Keeps the fixed reference ``(text, audio_path)`` anchor first, followed by at
+    most ``max_turns`` recent generated chunks within ``max_context_seconds``,
+    preventing per-chunk speaker drift on long-form narration without exceeding
+    context or VRAM limits.
+    """
+
+    def __init__(
+        self,
+        *,
+        ref_text: str | None = None,
+        ref_audio: str | None = None,
+        ref_duration_s: float = 0.0,
+        max_turns: int = 2,
+        max_context_seconds: float = 30.0,
+    ) -> None:
+        if max_turns < 0:
+            raise ValueError("max_turns must be >= 0")
+        if max_context_seconds <= 0:
+            raise ValueError("max_context_seconds must be > 0")
+        self.ref_text = ref_text.strip() if ref_text else None
+        self.ref_audio = ref_audio.strip() if ref_audio else None
+        self.ref_duration_s = max(0.0, float(ref_duration_s))
+        self.max_turns = max_turns
+        self.max_context_seconds = float(max_context_seconds)
+        self._turns: list[dict[str, object]] = []
+
+    def push_turn(self, text: str, audio_path: str, duration_s: float = 0.0) -> None:
+        """Append a newly synthesized chunk to the rolling context buffer."""
+        if self.max_turns == 0:
+            return
+        clean_text = text.strip()
+        clean_audio = audio_path.strip()
+        if not clean_text or not clean_audio:
+            return
+        self._turns.append({
+            "text": clean_text,
+            "audio_path": clean_audio,
+            "duration_s": max(0.0, float(duration_s)),
+        })
+        if len(self._turns) > self.max_turns:
+            self._turns = self._turns[-self.max_turns :]
+
+    def build_history(self) -> list[dict[str, object]]:
+        """Return ordered ``[{text, audio_path, duration_s, role}, ...]`` context."""
+        history: list[dict[str, object]] = []
+        used_s = 0.0
+        if self.ref_audio:
+            history.append({
+                "role": "reference",
+                "text": self.ref_text or "",
+                "audio_path": self.ref_audio,
+                "duration_s": self.ref_duration_s,
+            })
+            used_s += self.ref_duration_s
+
+        # Keep the newest turns that still fit inside max_context_seconds.
+        kept_turns: list[dict[str, object]] = []
+        for turn in reversed(self._turns):
+            dur = float(turn["duration_s"])
+            if kept_turns and used_s + dur > self.max_context_seconds:
+                break
+            if used_s + dur > self.max_context_seconds and self.ref_audio:
+                break
+            kept_turns.append({"role": "history", **turn})
+            used_s += dur
+        kept_turns.reverse()
+        history.extend(kept_turns)
+        return history

@@ -1,0 +1,5 @@
+# Isolated venv dependencies for CSM-1B + rsLoRA adapter support (CUDA 12.x)
+torch>=2.4
+transformers>=4.49
+peft>=0.14
+soundfile>=0.12
